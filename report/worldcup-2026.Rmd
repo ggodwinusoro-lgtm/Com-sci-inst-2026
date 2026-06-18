@@ -1,0 +1,171 @@
+---
+title: "World Cup 2026 — Data report"
+output: 
+  github_document: default
+---
+
+```{r setup, include=TRUE}
+# Load required libraries (install if missing)
+libs <- c("tidyverse", "rvest", "countrycode", "WDI", "knitr", "gt")
+inst <- libs[!(libs %in% installed.packages()[,"Package"])]
+if(length(inst)) install.packages(inst, repos = "https://cloud.r-project.org")
+
+library(tidyverse)
+library(rvest)
+library(countrycode)
+library(WDI)
+library(knitr)
+```
+
+## Goal
+This RMarkdown locates a freely available dataset (or scrapes Wikipedia if needed) about qualified teams for the 2026 FIFA World Cup, enriches each country with demographic data from the World Bank, and produces a summary table plus four visualisations. The output format is GitHub-flavoured Markdown (the YAML sets `github_document`).
+
+## Data acquisition
+This document attempts to:
+
+1. Read a CSV from a list of common locations (none guaranteed).
+2. Fall back to scraping the Wikipedia page: https://en.wikipedia.org/wiki/2026_FIFA_World_Cup looking for a table that lists qualified teams.
+
+```{r get-teams}
+# Candidate CSV URLs (left as examples; will likely not exist)
+csv_urls <- c(
+  "https://raw.githubusercontent.com/username/datasets/main/worldcup-2026-qualified.csv",
+  "https://example.com/worldcup-2026-qualified.csv"
+)
+
+teams_tbl <- NULL
+
+# Try CSV sources first
+for(u in csv_urls) {
+  try({
+    teams_try <- readr::read_csv(u, show_col_types = FALSE)
+    if("team" %in% tolower(names(teams_try)) || any(str_detect(names(teams_try), regex("country|team", ignore_case = TRUE)))) {
+      teams_tbl <- teams_try
+      message("Loaded teams from ", u)
+      break
+    }
+  }, silent = TRUE)
+}
+
+# If CSV not found, fallback: scrape Wikipedia
+if(is.null(teams_tbl)) {
+  message("Falling back to Wikipedia scraping...")
+  url <- "https://en.wikipedia.org/wiki/2026_FIFA_World_Cup"
+  page <- read_html(url)
+  # Grab all tables and look for a column containing 'Team' or 'Country'
+  tables <- page %>% html_table(fill = TRUE)
+  candidate <- NULL
+  for(t in tables) {
+    nm <- tolower(names(t))
+    if(any(str_detect(nm, "team|country|nation"))) {
+      candidate <- t
+      break
+    }
+  }
+  if(is.null(candidate)) {
+    # If we can't find a suitable table, fall back to hosts (guaranteed)
+    candidate <- tibble(Team = c("United States", "Mexico", "Canada"))
+    message("No qualified-teams table found on Wikipedia; using hosts as a minimal fallback.")
+  }
+  # Normalize to a tibble with column 'country'
+  cnm <- names(candidate)
+  team_col <- cnm[str_detect(tolower(cnm), "team|country|nation")][1]
+  teams_tbl <- candidate %>%
+    as_tibble() %>%
+    rename(country = !!team_col) %>%
+    select(country) %>%
+    distinct() %>%
+    mutate(country = str_trim(country))
+}
+
+teams_tbl <- teams_tbl %>% mutate(country = as.character(country))
+knitr::kable(teams_tbl)
+```
+
+## Enrich with World Bank data
+We'll fetch population and the share of population aged 0-14 (World Bank indicator SP.POP.0014.TO.ZS) as a proxy for "children's participation" when squad-level data aren't available.
+
+```{r enrich}
+# Map to ISO3c so WDI can find the country
+teams <- teams_tbl %>%
+  mutate(iso3 = countrycode(country, "country.name", "iso3c"),
+         continent = countrycode(country, "country.name", "continent"))
+
+# For countries not matched, try alternative conversions (manual fixes)
+teams <- teams %>%
+  mutate(iso3 = if_else(is.na(iso3) & country == "United States", "USA", iso3),
+         iso3 = if_else(is.na(iso3) & country == "Mexico", "MEX", iso3),
+         iso3 = if_else(is.na(iso3) & country == "Canada", "CAN", iso3))
+
+# Fetch 2021-2022 population and pct age 0-14 (most recent available)
+indicators <- c(pop = "SP.POP.TOTL", pct_0_14 = "SP.POP.0014.TO.ZS")
+wb_raw <- WDI(country = teams$iso3, indicator = indicators, extra = TRUE, start = 2020, end = as.integer(format(Sys.Date(), "%Y")))
+
+# Keep the most recent year per country
+wb_latest <- wb_raw %>%
+  group_by(iso3c) %>%
+  arrange(desc(year)) %>%
+  slice_head(n = 1) %>%
+  ungroup() %>%
+  select(iso3c, country = country, year, pop, pct_0_14)
+
+# Join back to teams
+report_tbl <- teams %>%
+  left_join(wb_latest, by = c("iso3" = "iso3c")) %>%
+  mutate(pop = as.numeric(pop), pct_0_14 = as.numeric(pct_0_14),
+         est_children = round(pop * pct_0_14 / 100))
+
+report_tbl %>%
+  select(country, iso3, continent, year, pop, pct_0_14, est_children) %>%
+  arrange(desc(pop)) %>%
+  knitr::kable()
+```
+
+## Visualisations
+
+```{r plots, fig.width=8, fig.height=4}
+library(ggplot2)
+# 1) Number of teams by continent
+p1 <- report_tbl %>%
+  count(continent, name = "teams") %>%
+  ggplot(aes(x = reorder(continent, teams), y = teams, fill = continent)) +
+  geom_col(show.legend = FALSE) +
+  coord_flip() +
+  labs(title = "Number of qualified teams by continent", x = "Continent", y = "Teams")
+
+# 2) Population bar chart
+p2 <- report_tbl %>%
+  ggplot(aes(x = reorder(country, pop), y = pop/1e6, fill = continent)) +
+  geom_col(show.legend = FALSE) +
+  coord_flip() +
+  labs(title = "Population (millions) of qualified countries", x = "Country", y = "Population (M)")
+
+# 3) Distribution of pct population aged 0-14
+p3 <- report_tbl %>%
+  ggplot(aes(x = pct_0_14)) +
+  geom_density(fill = "steelblue", alpha = 0.6, na.rm = TRUE) +
+  labs(title = "Distribution of % population aged 0-14 (proxy for children)", x = "% aged 0-14", y = "Density")
+
+# 4) Scatter: population vs % 0-14
+p4 <- report_tbl %>%
+  ggplot(aes(x = pop/1e6, y = pct_0_14, label = country, color = continent)) +
+  geom_point(size = 3) +
+  geom_text(data = subset(report_tbl, !is.na(pop) & pop/1e6 > 50), hjust = 0, nudge_x = 0.5, size = 3, show.legend = FALSE) +
+  labs(title = "Population vs % aged 0-14", x = "Population (M)", y = "% aged 0-14")
+
+# Print plots
+print(p1)
+print(p2)
+print(p3)
+print(p4)
+```
+
+## Notes and limitations
+- The code tries CSV sources first; if none are available it scrapes the 2026 FIFA World Cup Wikipedia page. Scraping depends on Wikipedia markup and may break if the page layout changes.
+- "Children's participation" is represented here by the share of population aged 0-14 from World Bank data as a proxy when squad-level youth player counts are not available. If you prefer a different proxy (e.g., players under 21 in official squads), we can attempt to pull squad lists from Wikipedia or FIFA when squads are published.
+
+```{r save, include=FALSE}
+# Save the cleaned table for reproducibility
+dir.create("data", showWarnings = FALSE)
+readr::write_csv(report_tbl, file = "data/worldcup-2026-qualified-enriched.csv")
+```
